@@ -677,6 +677,220 @@ class TOTPTimecode(unittest.TestCase):
                         normalize.assert_called_once_with(timestamp)
 
 
+class TOTPRollingWindowTest(unittest.TestCase):
+    """
+    Step-boundary, same-instant and drift-window semantics for rolling TOTP codes.
+
+    Every timestamp below is a fixed constant (a multiple of every exercised interval),
+    and the clock is mocked wherever now()/verify() default to the current time. The
+    results therefore neither depend on when the suite runs nor on any random input.
+    """
+
+    SECRET = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    BASE = 1_200_000  # divisible by every interval used here (1, 15, 30, 60 and 120)
+
+    def _totps(self, interval=30):
+        return (
+            pyotp.TOTP(self.SECRET, interval=interval),
+            pyotp.contrib.Steam(self.SECRET, interval=interval),
+        )
+
+    # --- Step edges: which window owns the boundary second -------------------------------
+
+    def test_timecode_owner_at_step_boundary(self):
+        for interval in (1, 15, 30, 60, 120):
+            totp = pyotp.TOTP(self.SECRET, interval=interval)
+            counter = self.BASE // interval
+            boundary = counter * interval
+            with self.subTest(interval=interval):
+                # The last whole and fractional instants before the edge stay in the old window.
+                self.assertEqual(totp.timecode(boundary - 1), counter - 1)
+                self.assertEqual(totp.timecode(boundary - 0.999999), counter - 1)
+                # The boundary second itself belongs wholly to the new window.
+                self.assertEqual(totp.timecode(boundary), counter)
+                self.assertEqual(totp.timecode(boundary + 0.999999), counter)
+                # The next edge hands ownership over again.
+                self.assertEqual(totp.timecode(boundary + interval - 1), counter)
+                self.assertEqual(totp.timecode(boundary + interval), counter + 1)
+
+    def test_boundary_second_is_not_shared_between_windows(self):
+        totp = pyotp.TOTP(self.SECRET)
+        boundary = self.BASE
+        old_code = totp.at(boundary - 1)
+        new_code = totp.at(boundary)
+        self.assertNotEqual(old_code, new_code)
+
+        # At the exact boundary second only the new-window code verifies.
+        self.assertTrue(totp.verify(new_code, for_time=boundary))
+        self.assertFalse(totp.verify(old_code, for_time=boundary))
+        # One second earlier only the old-window code verifies.
+        self.assertTrue(totp.verify(old_code, for_time=boundary - 1))
+        self.assertFalse(totp.verify(new_code, for_time=boundary - 1))
+
+        # Sweep every whole second around the edge: each one has exactly one owner counter,
+        # so the disputed second can never be accepted as two different windows.
+        for second in range(boundary - 30, boundary + 31):
+            with self.subTest(second=second):
+                owner = second // 30
+                self.assertEqual(totp.timecode(second), owner)
+                self.assertEqual(totp.at(second), totp.generate_otp(owner))
+
+    def test_fractional_seconds_truncate_without_creating_a_window(self):
+        totp = pyotp.TOTP(self.SECRET)
+        boundary = self.BASE
+        for truncated, fractional in (
+            (boundary - 1, boundary - 0.999),
+            (boundary - 1, boundary - 0.001),
+            (boundary, boundary + 0.5),
+            (boundary, boundary + 0.999999),
+        ):
+            with self.subTest(truncated=truncated, fractional=fractional):
+                self.assertEqual(totp.timecode(fractional), totp.timecode(truncated))
+                self.assertEqual(totp.at(fractional), totp.at(truncated))
+
+    # --- Different offsets representing the same instant ---------------------------------
+
+    def test_same_instant_equivalent_across_representations(self):
+        boundary = self.BASE
+        aware_utc = datetime.datetime.fromtimestamp(boundary, datetime.timezone.utc)
+        representations = (
+            boundary,
+            float(boundary),
+            boundary + 0.5,
+            aware_utc,
+            aware_utc.astimezone(datetime.timezone(datetime.timedelta(hours=5, minutes=30))),
+            aware_utc.astimezone(datetime.timezone(datetime.timedelta(hours=-8))),
+        )
+        for totp in self._totps():
+            counter = boundary // 30
+            expected = totp.generate_otp(counter)
+            for for_time in representations:
+                with self.subTest(otp=type(totp).__name__, for_time=for_time):
+                    self.assertEqual(totp.timecode(for_time), counter)
+                    self.assertEqual(totp.at(for_time), expected)
+                    self.assertTrue(totp.verify(expected, for_time=for_time))
+                    self.assertEqual(totp.verify_and_get_timecode(expected, for_time=for_time), counter)
+
+    def test_counter_offset_represents_a_shifted_instant(self):
+        totp = pyotp.TOTP(self.SECRET)
+        boundary = self.BASE
+        counter = boundary // 30
+        # An offset on the counter is exactly the code for the instant one window away.
+        self.assertEqual(totp.at(boundary, counter_offset=1), totp.at(boundary + 30))
+        self.assertEqual(totp.at(boundary, counter_offset=-1), totp.at(boundary - 30))
+
+        drifted = totp.at(boundary, counter_offset=1)
+        # Without drift tolerance the adjacent code is foreign; with one tick it is accepted
+        # and the matched timecode reveals it represents the next window, not the current one.
+        self.assertFalse(totp.verify(drifted, for_time=boundary))
+        self.assertTrue(totp.verify(drifted, for_time=boundary, valid_window=1))
+        self.assertEqual(
+            totp.verify_and_get_timecode(drifted, for_time=boundary, valid_window=1), counter + 1
+        )
+
+    # --- Drift window: the actual accepted range -----------------------------------------
+
+    def test_valid_window_accepts_exactly_counters_within_drift(self):
+        boundary = self.BASE
+        counter = boundary // 30
+        for totp in self._totps():
+            for window in range(4):
+                for delta in range(-4, 5):
+                    candidate = totp.generate_otp(counter + delta)
+                    accepted = abs(delta) <= window
+                    with self.subTest(otp=type(totp).__name__, window=window, delta=delta):
+                        self.assertIs(
+                            totp.verify(candidate, for_time=boundary, valid_window=window), accepted
+                        )
+                        if accepted:
+                            self.assertEqual(
+                                totp.verify_and_get_timecode(
+                                    candidate, for_time=boundary, valid_window=window
+                                ),
+                                counter + delta,
+                            )
+                        else:
+                            with self.assertRaises(pyotp.OTPVerificationError):
+                                totp.verify_and_get_timecode(
+                                    candidate, for_time=boundary, valid_window=window
+                                )
+
+    def test_drift_acceptance_span_in_wallclock_seconds(self):
+        for interval in (1, 15, 30, 60):
+            for window in (0, 1, 2):
+                totp = pyotp.TOTP(self.SECRET, interval=interval)
+                counter = self.BASE // interval
+                code = totp.generate_otp(counter)
+                first_accepted = (counter - window) * interval
+                first_rejected_after = (counter + window + 1) * interval
+                with self.subTest(interval=interval, window=window):
+                    # The accepted span is exactly (2 * window + 1) intervals long.
+                    self.assertEqual(
+                        first_rejected_after - first_accepted, (2 * window + 1) * interval
+                    )
+                    # Second-by-second sweep over the span and both neighboring seconds,
+                    # covering the first, middle and last accepted second of each window.
+                    for second in range(first_accepted - 1, first_rejected_after + 1):
+                        self.assertIs(
+                            totp.verify(code, for_time=second, valid_window=window),
+                            first_accepted <= second < first_rejected_after,
+                        )
+
+    # --- Expiration boundary, made observable --------------------------------------------
+
+    def test_code_expires_exactly_at_following_boundary(self):
+        boundary = self.BASE
+        for totp in self._totps():
+            counter = boundary // 30
+            code = totp.at(boundary)
+            expiry = boundary + 30
+            with self.subTest(otp=type(totp).__name__):
+                # The expiry instant is observable as the simultaneous counter and verify flip.
+                self.assertEqual(totp.timecode(expiry - 1), counter)
+                self.assertEqual(totp.timecode(expiry), counter + 1)
+                self.assertTrue(totp.verify(code, for_time=expiry - 1))
+                self.assertFalse(totp.verify(code, for_time=expiry))
+                with self.assertRaises(pyotp.OTPVerificationError):
+                    totp.verify_and_get_timecode(code, for_time=expiry)
+
+                # Same observation through the mocked current-time path.
+                with patch("pyotp.totp.time.time", return_value=boundary):
+                    self.assertEqual(totp.now(), code)
+                    self.assertTrue(totp.verify(code))
+                with patch("pyotp.totp.time.time", return_value=expiry):
+                    self.assertFalse(totp.verify(code))
+                    with self.assertRaises(pyotp.OTPVerificationError):
+                        totp.verify_and_get_timecode(code)
+
+                # A one-tick drift window buys exactly one more interval, then it expires again.
+                self.assertTrue(totp.verify(code, for_time=expiry, valid_window=1))
+                self.assertFalse(totp.verify(code, for_time=boundary + 60, valid_window=1))
+
+    def test_expiry_tracks_configured_interval(self):
+        for interval in (15, 60, 120):
+            totp = pyotp.TOTP(self.SECRET, interval=interval)
+            code = totp.at(self.BASE)
+            with self.subTest(interval=interval):
+                self.assertTrue(totp.verify(code, for_time=self.BASE + interval - 1))
+                self.assertFalse(totp.verify(code, for_time=self.BASE + interval))
+
+    def test_remaining_lifetime_predicts_the_expiry_second(self):
+        interval = 30
+        totp = pyotp.TOTP(self.SECRET, interval=interval)
+        # For every whole second across two windows, derive the remaining lifetime arithmetically
+        # and confirm the code stops verifying at precisely that second. No clock access needed.
+        for second in range(self.BASE - interval, self.BASE + interval + 1):
+            remaining = interval - second % interval
+            code = totp.at(second)
+            with self.subTest(second=second, remaining=remaining):
+                self.assertTrue(totp.verify(code, for_time=second + remaining - 1))
+                self.assertFalse(totp.verify(code, for_time=second + remaining))
+                if second % interval == 0:
+                    # A boundary second starts a fresh full-interval lifetime.
+                    self.assertEqual(remaining, interval)
+                    self.assertEqual(totp.timecode(second), second // interval)
+
+
 class SteamTOTP(unittest.TestCase):
     def test_legacy_example_secret(self):
         with self.assertWarns(pyotp.InsecureSecretWarning):
